@@ -200,13 +200,14 @@ mod tests {
     use crate::policy::{AuditConfig, CostConfig};
 
     fn cfg_with(cost: CostConfig, log_path: &str) -> Config {
-        let mut cfg = Config::default();
-        cfg.cost = cost;
-        cfg.audit = AuditConfig {
-            enabled: true,
-            log_path: log_path.to_string(),
-        };
-        cfg
+        Config {
+            cost,
+            audit: AuditConfig {
+                enabled: true,
+                log_path: log_path.to_string(),
+            },
+            ..Config::default()
+        }
     }
 
     #[test]

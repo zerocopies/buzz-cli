@@ -47,7 +47,7 @@ impl InferenceProvider for GroqProvider {
     async fn generate(
         &mut self,
         messages: &[ChatTurn],
-        on_token: &mut (dyn FnMut(&str) + Send),
+        on_token: &mut (dyn FnMut(&str) -> bool + Send),
     ) -> Result<ProviderResponse, Box<dyn Error + Send + Sync>> {
         let start = std::time::Instant::now();
         let response = self
@@ -71,6 +71,10 @@ impl InferenceProvider for GroqProvider {
         }
 
         let mut content = String::new();
+        // Set when the caller's on_token returns false — the mid-stream
+        // abort signal. The stream stops reading and whatever already
+        // streamed is returned as a normal (partial) response.
+        let mut aborted = false;
         // Real usage, if a chunk happens to include it (OpenAI-compatible
         // APIs vary on this); falls back to a length-based estimate below
         // if never populated, same conservative approach already used for
@@ -84,7 +88,10 @@ impl InferenceProvider for GroqProvider {
             };
             if let Some(piece) = chunk["choices"][0]["delta"]["content"].as_str() {
                 content.push_str(piece);
-                on_token(piece);
+                if !on_token(piece) {
+                    aborted = true;
+                    return false; // caller aborted — keep what streamed, stop reading
+                }
             }
             if let Some(usage) = chunk.get("usage") {
                 real_input_tokens = usage["prompt_tokens"].as_u64();
@@ -94,7 +101,7 @@ impl InferenceProvider for GroqProvider {
         })
         .await?;
 
-        if content.is_empty() {
+        if content.is_empty() && !aborted {
             return Err("No content in Groq response".into());
         }
 

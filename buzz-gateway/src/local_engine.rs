@@ -72,7 +72,7 @@ impl LocalEngine {
     pub async fn generate(
         self: &Arc<Self>,
         prompt: String,
-        mut on_token: impl FnMut(&str) + Send + 'static,
+        mut on_token: impl FnMut(&str) -> bool + Send + 'static,
     ) -> Result<ProviderResponse, String> {
         let this = Arc::clone(self);
         tokio::task::spawn_blocking(move || {

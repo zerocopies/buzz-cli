@@ -27,7 +27,7 @@ impl InferenceProvider for HuggingFaceProvider {
     async fn generate(
         &mut self,
         messages: &[ChatTurn],
-        _on_token: &mut (dyn FnMut(&str) + Send),
+        _on_token: &mut (dyn FnMut(&str) -> bool + Send),
     ) -> Result<ProviderResponse, Box<dyn Error + Send + Sync>> {
         let url = format!("{}/{}", HF_ENDPOINT, self.model);
 

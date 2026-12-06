@@ -47,7 +47,7 @@ impl InferenceProvider for GeminiProvider {
     async fn generate(
         &mut self,
         messages: &[ChatTurn],
-        on_token: &mut (dyn FnMut(&str) + Send),
+        on_token: &mut (dyn FnMut(&str) -> bool + Send),
     ) -> Result<ProviderResponse, Box<dyn Error + Send + Sync>> {
         // streamGenerateContent + alt=sse is Gemini's documented streaming
         // endpoint — same request body as generateContent, different path
@@ -79,6 +79,10 @@ impl InferenceProvider for GeminiProvider {
         }
 
         let mut content = String::new();
+        // Set when the caller's on_token returns false — the mid-stream
+        // abort signal. The stream stops reading and whatever already
+        // streamed is returned as a normal (partial) response.
+        let mut aborted = false;
         let mut real_input_tokens: Option<u64> = None;
         let mut real_output_tokens: Option<u64> = None;
 
@@ -88,7 +92,10 @@ impl InferenceProvider for GeminiProvider {
             };
             if let Some(piece) = chunk["candidates"][0]["content"]["parts"][0]["text"].as_str() {
                 content.push_str(piece);
-                on_token(piece);
+                if !on_token(piece) {
+                    aborted = true;
+                    return false; // caller aborted — keep what streamed, stop reading
+                }
             }
             if let Some(usage) = chunk.get("usageMetadata") {
                 real_input_tokens = usage["promptTokenCount"].as_u64();
@@ -98,7 +105,7 @@ impl InferenceProvider for GeminiProvider {
         })
         .await?;
 
-        if content.is_empty() {
+        if content.is_empty() && !aborted {
             return Err("No content in Gemini response".into());
         }
 

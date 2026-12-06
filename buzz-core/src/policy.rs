@@ -20,6 +20,15 @@ pub struct RoutingConfig {
     pub cloud_fallback_order: Vec<String>,
     #[serde(default = "RoutingConfig::default_smart_routing")]
     pub smart_routing: bool,
+    /// Redact-and-restore: when a message's sensitive content is entirely
+    /// typed entities (emails, SSNs, cards, keys, IPs, phones), route it to
+    /// the cloud with each entity replaced by a placeholder ([EMAIL_1],
+    /// [SSN_1], …) and restore the real values into the reply locally.
+    /// The mapping never leaves the machine. Keyword-based sensitivity
+    /// ("my password is …") still forces fully local — only reliably
+    /// detectable entities can be safely pseudonymized.
+    #[serde(default = "RoutingConfig::default_redact_before_cloud")]
+    pub redact_before_cloud: bool,
 }
 
 impl RoutingConfig {
@@ -34,6 +43,10 @@ impl RoutingConfig {
     fn default_smart_routing() -> bool {
         true
     }
+
+    fn default_redact_before_cloud() -> bool {
+        true
+    }
 }
 
 impl Default for RoutingConfig {
@@ -42,6 +55,7 @@ impl Default for RoutingConfig {
             always_local_if_sensitive: true,
             cloud_fallback_order: vec!["groq".to_string()],
             smart_routing: true,
+            redact_before_cloud: true,
         }
     }
 }

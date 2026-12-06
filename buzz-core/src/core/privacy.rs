@@ -7,7 +7,9 @@ lazy_static! {
     // A phone-shaped 10-digit run that is NOT embedded in a longer digit
     // run — without the surrounding non-digit guards, any 10 consecutive
     // digits (part of a credit card, an order number, a timestamp) matched.
-    static ref PHONE_REGEX: Regex = Regex::new(r"(?:\A|\D)\d{3}[-.]?\d{3}[-.]?\d{4}(?:\D|\z)").unwrap();
+    // Capture group 1 isolates the digits-only phone number — the match
+    // itself includes the surrounding non-digit guards.
+    static ref PHONE_REGEX: Regex = Regex::new(r"(?:\A|\D)(\d{3}[-.]?\d{3}[-.]?\d{4})(?:\D|\z)").unwrap();
     // 16-digit card shape (Visa/MC/Discover) and Amex's 4-6-5 shape.
     // Regex match alone is NOT enough — every candidate is Luhn-validated
     // below, which rejects the vast majority of ordinary 16-digit numbers.
@@ -192,6 +194,94 @@ pub fn get_privacy_report(text: &str) -> String {
             .collect::<Vec<_>>()
             .join("\n")
     )
+}
+
+/// The kinds of sensitive content that redact-and-restore can safely
+/// pseudonymize: each has a typed placeholder and a regex-anchored span.
+/// Keyword-level sensitivity is deliberately absent — free-text signals
+/// ("my password is …") can't be pseudonymized without guessing at where
+/// the secret ends, so those messages keep going fully local.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntityType {
+    Ssn,
+    Email,
+    Phone,
+    CreditCard,
+    ApiKey,
+    Ip,
+}
+
+impl EntityType {
+    pub fn placeholder_tag(self) -> &'static str {
+        match self {
+            EntityType::Ssn => "SSN",
+            EntityType::Email => "EMAIL",
+            EntityType::Phone => "PHONE",
+            EntityType::CreditCard => "CARD",
+            EntityType::ApiKey => "API_KEY",
+            EntityType::Ip => "IP",
+        }
+    }
+}
+
+/// All typed entity spans in `text` as (start, end, kind), byte offsets,
+/// non-overlapping, longest match wins. This is the detection layer
+/// redact-and-restore builds on — the same detectors `scan_text` uses,
+/// but with positions instead of just a boolean.
+pub fn entity_matches(text: &str) -> Vec<(usize, usize, EntityType)> {
+    let mut spans: Vec<(usize, usize, EntityType)> = Vec::new();
+
+    for m in SSN_REGEX.find_iter(text) {
+        spans.push((m.start(), m.end(), EntityType::Ssn));
+    }
+    for m in EMAIL_REGEX.find_iter(text) {
+        spans.push((m.start(), m.end(), EntityType::Email));
+    }
+    for m in PHONE_REGEX.captures_iter(text) {
+        if let Some(g) = m.get(1) {
+            spans.push((g.start(), g.end(), EntityType::Phone));
+        }
+    }
+    for m in CREDIT_CARD_REGEX.find_iter(text) {
+        let digits: Vec<u8> = m
+            .as_str()
+            .chars()
+            .filter_map(|c| c.to_digit(10).map(|d| d as u8))
+            .collect();
+        if luhn_valid(&digits) {
+            spans.push((m.start(), m.end(), EntityType::CreditCard));
+        }
+    }
+    for m in VENDOR_KEY_REGEX.find_iter(text) {
+        spans.push((m.start(), m.end(), EntityType::ApiKey));
+    }
+    for m in IPV6_REGEX.find_iter(text) {
+        spans.push((m.start(), m.end(), EntityType::Ip));
+    }
+    for m in IP_REGEX.find_iter(text) {
+        spans.push((m.start(), m.end(), EntityType::Ip));
+    }
+
+    // Longest match wins on overlap: sort by start, then longest first,
+    // and keep a match only if it starts at or after the previous keeper's
+    // end.
+    spans.sort_by_key(|s| (s.0, std::cmp::Reverse(s.1)));
+    let mut out = Vec::with_capacity(spans.len());
+    let mut last_end = 0usize;
+    for (start, end, kind) in spans {
+        if start < last_end {
+            continue;
+        }
+        out.push((start, end, kind));
+        last_end = end;
+    }
+    out
+}
+
+/// True when `text` contains at least one typed, redactable entity — the
+/// precondition for the redact-and-restore route.
+pub fn has_redactable_entities(text: &str) -> bool {
+    !entity_matches(text).is_empty()
 }
 
 #[cfg(test)]

@@ -33,7 +33,17 @@ Buzz's engine has been verified working against these architectures — any offi
 | **Qwen2.5 / Qwen2.5-Coder** | 1.5B, 3B | Recommended default — smallest, fastest on ordinary laptop hardware |
 | **Llama 3.1 / 3.2** | 3B, 8B | Also fully supported |
 
-A good starting point — small, fast, official:
+The easiest way — Buzz downloads it for you, resumable and SHA-256-verified:
+
+```bash
+buzz models pull qwen2.5-coder-1.5b          # downloads into ~/.buzz/models
+buzz models pull qwen2.5-coder-1.5b --set    # ...and points your config at it
+buzz models list                             # see the full catalog
+```
+
+Downloads land in `~/.buzz/models` and are **resumable** — an interrupted pull continues from where it stopped instead of restarting. Buzz computes the file's SHA-256 while downloading, verifies it against a pinned hash when one exists, and otherwise records it in a `.sha256` sidecar next to the model so you can compare it against the upstream checksum yourself. Honest caveat: the catalog's pinned hashes are not yet populated, so verification today means *recorded and reported*, not *pre-verified against a known-good value*.
+
+You can still download manually if you prefer:
 
 ```bash
 huggingface-cli download Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF qwen2.5-coder-1.5b-instruct-q4_k_m.gguf --local-dir ~/.buzz/models
@@ -90,7 +100,7 @@ buzz-cli
 Starts an interactive chat. Type a message, press Enter, get a reply.
 
 ```
-Buzz — type a message, /settings, /provider <name>, /privacy <text>, /reset, or /quit
+Buzz — type a message, /settings, /provider <name>, /privacy <text>, /audit, /insights, /reset, or /quit
 
 > what's a good name for a coffee shop?
 [local] simple query (complexity=1)
@@ -116,9 +126,12 @@ Sends a single prompt, prints the answer, exits. No conversation memory. Add `--
 | `/settings <provider\|model\|budget> <value>` | Set your own API key for a provider, or change the model path / budget, without leaving the chat |
 | `/provider <name>` | Route the *next* message only to a specific provider (`local` or one of your configured cloud providers) — routing then returns to automatic |
 | `/privacy <text>` | Run the sensitivity scan on arbitrary text and show exactly what it flags — never sends anything anywhere |
+| `/insights` | Aggregate your audit log into routing insights — local-vs-cloud split, actual spend, estimated savings from local routing, sensitivity forced-local count, today's totals |
 | `/reset` | Clear conversation memory and the response cache |
 | `/stats` | Show session token and spend totals |
 | `/quit` or `/exit` | Leave |
+
+While a reply is streaming, press **ESC** (or Ctrl+C) to abort it — you keep what already streamed, nothing further is generated or billed. (Streaming providers — local, Groq, Gemini — honor the abort; HuggingFace has no streaming API and cannot be interrupted mid-reply.)
 
 Example — adding your own key for a provider without re-running setup:
 ```
@@ -140,7 +153,9 @@ The local engine keeps the same memory in its KV cache instead (only your latest
 
 Every message is checked in this order:
 
-1. **Sensitive content check** — if the message matches a pattern for an SSN, email, phone number, Luhn-valid credit card, API key/token (known vendor prefixes like `sk-`, `ghp_`, `AKIA`, plus high-entropy unprefixed tokens), IP address, or a sensitive keyword (password, secret, credential, etc.), it is forced local. No exceptions, regardless of provider setting. Because cloud providers receive the whole conversation, the scan covers **everything that would leave the machine** — an earlier sensitive turn keeps later messages local too. Use `/privacy <text>` to see exactly what the scan flags before you send anything.
+1. **Sensitive content check** — if the message matches a pattern for an SSN, email, phone number, Luhn-valid credit card, API key/token (known vendor prefixes like `sk-`, `ghp_`, `AKIA`, plus high-entropy unprefixed tokens), IP address, or a sensitive keyword (password, secret, credential, etc.), it would be forced local. Because cloud providers receive the whole conversation, the scan covers **everything that would leave the machine** — an earlier sensitive turn affects later messages too. Use `/privacy <text>` to see exactly what the scan flags before you send anything.
+
+   **Redact-and-restore** (on by default via `redact_before_cloud = true` in `~/.buzz/config.toml`): when the sensitive content is typed entities — emails, SSNs, cards, keys, IPs, phones — and not free-text keyword signals, Buzz doesn't force the message local. It replaces each entity with a typed placeholder (`[EMAIL_1]`, `[SSN_1]`, …), sends the placeholder version to the cloud provider, and swaps the real values back into the reply after it arrives, locally. The mapping table never leaves your machine. You get cloud quality on sensitive mail-merge-style prompts without the raw values ever being transmitted. If the sensitivity is keyword-based ("my password is…") rather than a detectable entity, the message still goes fully local — Buzz can only redact what it can reliably detect.
 2. **Manual override** — if you just ran `/provider <name>`, that applies to this one message.
 3. **Complexity** — short, simple messages stay local; longer or more complex ones may route to your configured cloud fallback provider, if one is set up.
 
@@ -206,7 +221,7 @@ Everything above is Buzz telling you what it did, in the moment. There's a compa
 
 ## Caching
 
-If you ask the exact same question twice in one session, the second time is instant and free — Buzz reuses the earlier answer instead of generating (or paying for) it again. Matching ignores case and extra whitespace, so `hi?` and `hi ?` hit the same entry; the cache holds the last 256 distinct questions per session:
+If you ask the same question twice in one session, the second time is instant and free — Buzz reuses the earlier answer instead of generating (or paying for) it again. Matching ignores case and extra whitespace, so `hi?` and `hi ?` hit the same entry, and a **semantic layer** also catches close paraphrases: questions are compared by character-trigram similarity, and a stored answer is reused when a new question is ≥ 90% similar. The threshold is deliberately strict — a false hit serves a wrong answer for free, which is worse than a miss that costs one generation. The cache holds the last 256 distinct questions per session:
 
 ```
 > hi who are you?
@@ -216,9 +231,33 @@ If you ask the exact same question twice in one session, the second time is inst
 > hi who are you?
 [cached] repeated question — reusing earlier answer, no cost
 ...same reply... (20 tokens · $0.000000 this reply — served from cache · ...)
+
+> hi, who are you exactly?
+[cached] similar question — reusing earlier answer, no cost
+...same reply...
 ```
 
 `/reset` clears the cache along with conversation memory.
+
+---
+
+## Local-draft → cloud-refine
+
+When a message runs locally, Buzz offers one-keypress refinement: `Refine this answer with groq? [y/N]` (the provider is the first cloud fallback you have a key for). Saying yes sends the conversation — with redact-and-restore applied if it contains typed sensitive entities — to that provider and swaps the improved answer in for the local draft. Saying no (or a failed refine) keeps the local draft untouched. You decide per turn exactly what leaves, and the spend is small because only already-generated answers get polished.
+
+---
+
+## Audit log
+
+Every routing decision is written to a hash-chained, tamper-evident audit log. Three ways to read it:
+
+```bash
+buzz audit export --from 2025-01-01 --to 2025-01-31   # dated export
+buzz audit verify                                     # check the hash chain
+buzz audit live                                       # tail it as traffic happens
+```
+
+`buzz audit live` prints each entry as it lands — routing decisions, costs, sensitivity flags — which makes the gateway/compliance story tangible: run it next to `buzz-gateway` and watch every request's local-vs-cloud outcome in real time. Inside a chat session, `/insights` aggregates the same log into numbers: local-vs-cloud split, actual spend, estimated savings versus all-cloud, and how often sensitivity forced local.
 
 ---
 

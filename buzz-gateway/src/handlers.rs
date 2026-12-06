@@ -162,8 +162,20 @@ async fn dispatch(
     state: &AppState,
     target: &RouteTarget,
     messages: &[buzz_core::ChatTurn],
-    mut on_token: impl FnMut(&str) + Send + 'static,
+    mut on_token: impl FnMut(&str) -> bool + Send + 'static,
 ) -> Result<buzz_core::ProviderResponse, String> {
+    // Redact-and-restore mirrors the CLI: cloud targets receive typed
+    // placeholders ([EMAIL_1], [SSN_1], …) instead of real entities, and
+    // the mapping is restored into the reply before it leaves this
+    // process — the mapping never crosses the network boundary.
+    let mut send: Vec<buzz_core::ChatTurn> = messages.to_vec();
+    let mut mapping: Vec<buzz_core::Redaction> = Vec::new();
+    if !matches!(target, RouteTarget::Local) && state.config.routing.redact_before_cloud {
+        if let Some(outcome) = buzz_core::redact_messages(messages) {
+            send = outcome.messages;
+            mapping = outcome.mapping;
+        }
+    }
     match target {
         RouteTarget::Local => {
             // LocalEngine resets its KV cache before every generation —
@@ -180,8 +192,9 @@ async fn dispatch(
                 return Err("no groq_api_key configured".to_string());
             }
             buzz_cli::providers::GroqProvider::new(key.to_string(), None)
-                .generate(messages, &mut on_token)
+                .generate(&send, &mut on_token)
                 .await
+                .map(|resp| restore(resp, &mapping))
                 .map_err(|e| e.to_string())
         }
         RouteTarget::Gemini => {
@@ -190,8 +203,9 @@ async fn dispatch(
                 return Err("no gemini_api_key configured".to_string());
             }
             buzz_cli::providers::GeminiProvider::new(key.to_string(), None)
-                .generate(messages, &mut on_token)
+                .generate(&send, &mut on_token)
                 .await
+                .map(|resp| restore(resp, &mapping))
                 .map_err(|e| e.to_string())
         }
         // HuggingFace's InferenceProvider impl ignores on_token entirely
@@ -204,8 +218,9 @@ async fn dispatch(
                 return Err("no hf_api_key configured".to_string());
             }
             buzz_cli::providers::HuggingFaceProvider::new(key.to_string(), None)
-                .generate(messages, &mut on_token)
+                .generate(&send, &mut on_token)
                 .await
+                .map(|resp| restore(resp, &mapping))
                 .map_err(|e| e.to_string())
         }
         RouteTarget::BazaarLink => {
@@ -214,8 +229,9 @@ async fn dispatch(
                 return Err("no bazaarlink_api_key configured".to_string());
             }
             buzz_cli::providers::BazaarLinkProvider::new(key.to_string(), None)
-                .generate(messages, &mut on_token)
+                .generate(&send, &mut on_token)
                 .await
+                .map(|resp| restore(resp, &mapping))
                 .map_err(|e| e.to_string())
         }
         // decide_route never actually produces this — buzz-core's
@@ -223,6 +239,21 @@ async fn dispatch(
         // only ever constructs Local/Groq/Gemini/HuggingFace/BazaarLink.
         // Fail closed rather than silently doing nothing if that ever changes.
         RouteTarget::OpenAi => Err("openai routing target has no provider client wired".into()),
+    }
+}
+
+/// Restore real values into a cloud reply using the redaction mapping.
+/// No-op when nothing was redacted.
+fn restore(
+    resp: buzz_core::ProviderResponse,
+    mapping: &[buzz_core::Redaction],
+) -> buzz_core::ProviderResponse {
+    if mapping.is_empty() {
+        return resp;
+    }
+    buzz_core::ProviderResponse {
+        content: buzz_core::restore_text(&resp.content, mapping),
+        ..resp
     }
 }
 
@@ -237,7 +268,7 @@ async fn blocking_response(
     decision: RouteDecision,
     messages: Vec<buzz_core::ChatTurn>,
 ) -> Response {
-    match dispatch(&state, &decision.target, &messages, |_| {}).await {
+    match dispatch(&state, &decision.target, &messages, |_| true).await {
         Ok(resp) => {
             let cost =
                 buzz_core::calculate_cost(resp.input_tokens, resp.output_tokens, decision.provider);
@@ -330,6 +361,7 @@ fn stream_response(
             tokio::spawn(async move {
                 dispatch(&state, &target, &messages, move |piece: &str| {
                     let _ = tx.send(piece.to_string());
+                    true
                 })
                 .await
             })

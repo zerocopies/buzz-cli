@@ -56,7 +56,7 @@ impl InferenceProvider for BazaarLinkProvider {
     async fn generate(
         &mut self,
         messages: &[ChatTurn],
-        on_token: &mut (dyn FnMut(&str) + Send),
+        on_token: &mut (dyn FnMut(&str) -> bool + Send),
     ) -> Result<ProviderResponse, Box<dyn Error + Send + Sync>> {
         let client = super::http_client();
         let request = BazaarLinkRequest {
@@ -95,7 +95,10 @@ impl InferenceProvider for BazaarLinkProvider {
             .map(|c| c.message.content.clone())
             .unwrap_or_default();
 
-        on_token(&content);
+        // BazaarLink returns the full response in one shot (no streaming
+        // API) — the abort signal can't apply mid-reply, so the return
+        // value is deliberately ignored.
+        let _ = on_token(&content);
 
         Ok(ProviderResponse {
             content,
