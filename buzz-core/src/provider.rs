@@ -80,7 +80,12 @@ impl ProviderResponse {
 /// `on_token` is called for each incrementally decoded piece, for providers
 /// that support streaming (currently the local engine and Groq/Gemini);
 /// providers that only return a full response at once simply never call
-/// it.
+/// it. Returning `false` from `on_token` asks the provider to stop
+/// generating — the mid-stream abort signal (ESC in the TUI). Providers
+/// keep whatever has already streamed and return it as a normal response;
+/// providers that cannot observe per-token delivery (HuggingFace's
+/// non-streaming API, the local engine's blocking callback) simply ignore
+/// the return value and run to completion.
 ///
 /// `Send` bound on both `on_token` and the error type: buzz-gateway calls
 /// this from Axum handlers on a multi-threaded Tokio runtime, where the
@@ -99,7 +104,7 @@ pub trait InferenceProvider {
     async fn generate(
         &mut self,
         messages: &[ChatTurn],
-        on_token: &mut (dyn FnMut(&str) + Send),
+        on_token: &mut (dyn FnMut(&str) -> bool + Send),
     ) -> Result<ProviderResponse, Box<dyn std::error::Error + Send + Sync>>;
 }
 

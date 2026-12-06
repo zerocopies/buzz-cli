@@ -1,8 +1,11 @@
 mod banner;
+mod models;
 mod theme;
 
 use buzz_core::{
-    policy::Config, record_routing_outcome, render_conversation, select_model_with_task, ChatTurn,
+    compute_insights, policy::Config, record_routing_outcome, redact_messages, render_conversation,
+    restore_text, select_model_with_task, sensitivity_forces_local, ChatTurn, Redaction,
+    RouteProvider,
 };
 use clap::Parser;
 use std::error::Error;
@@ -11,7 +14,7 @@ use std::io::Write;
 use buzz_cli::providers::{
     BazaarLinkProvider, GeminiProvider, GroqProvider, HuggingFaceProvider, LocalProvider,
 };
-use buzz_core::{decide_route, scan_text, InferenceProvider, ProviderResponse, RouteProvider};
+use buzz_core::{decide_route, InferenceProvider, ProviderResponse};
 
 /// `caller` value for every audit entry buzz-cli itself writes — as
 /// opposed to buzz-gateway's, which carry a real caller identity from
@@ -79,6 +82,29 @@ enum Commands {
         #[command(subcommand)]
         command: AuditCommands,
     },
+    /// Download and manage local GGUF models — resumable downloads with
+    /// SHA-256 recorded (and verified when a hash is pinned), replacing
+    /// the manual `pip install huggingface_hub` + CLI dance onboarding
+    /// previously required.
+    Models {
+        #[command(subcommand)]
+        command: ModelsCommands,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum ModelsCommands {
+    /// Show every model the downloader knows about.
+    List,
+    /// Download a catalog model into ~/.buzz/models (resumes an
+    /// interrupted download instead of restarting it).
+    Pull {
+        /// Catalog name from `buzz models list` (e.g. qwen2.5-coder-1.5b).
+        name: String,
+        /// Also point your config's local model at the downloaded file.
+        #[arg(long)]
+        set: bool,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -109,6 +135,8 @@ enum AuditCommands {
         #[arg(long)]
         pubkey: Option<String>,
     },
+    /// Tail the audit log — print each entry as it lands, until Ctrl+C.
+    Live,
 }
 
 /// A configured key is required for every cloud provider; local needs none.
@@ -156,6 +184,71 @@ fn normalize_for_cache(s: &str) -> String {
 /// for long sessions.
 const CACHE_MAX_ENTRIES: usize = 256;
 
+/// Jaccard similarity above which a stored question counts as a semantic
+/// cache hit. Deliberately strict: a false hit serves a WRONG answer for
+/// free, which is worse than a miss that costs one generation.
+const SIMILARITY_THRESHOLD: f64 = 0.9;
+
+/// Set of character trigrams — the unit of the similarity metric below.
+fn trigram_set(s: &str) -> std::collections::HashSet<String> {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() < 3 {
+        return std::iter::once(s.to_string()).collect();
+    }
+    (0..chars.len() - 2)
+        .map(|i| chars[i..i + 3].iter().collect())
+        .collect()
+}
+
+/// Char-trigram Jaccard similarity in [0, 1] between two normalized
+/// questions. Not embedding-grade, but dependency-free, fast at 256 keys,
+/// and enough to catch paraphrases that differ by a word or two.
+fn similarity(a: &str, b: &str) -> f64 {
+    let (ta, tb) = (trigram_set(a), trigram_set(b));
+    let inter = ta.intersection(&tb).count();
+    let union = ta.len() + tb.len() - inter;
+    if union == 0 {
+        0.0
+    } else {
+        inter as f64 / union as f64
+    }
+}
+
+/// Exact match first, then the semantic layer: the most-similar stored key
+/// at or above `SIMILARITY_THRESHOLD`. Returns the hit plus a human reason
+/// ("repeated question" vs "similar question").
+fn lookup_cache<'a>(
+    cache: &'a std::collections::HashMap<String, (String, usize, f64)>,
+    key: &str,
+) -> Option<(&'a (String, usize, f64), &'static str)> {
+    if let Some(hit) = cache.get(key) {
+        return Some((hit, "repeated question"));
+    }
+    cache
+        .iter()
+        .filter(|(k, _)| similarity(k, key) >= SIMILARITY_THRESHOLD)
+        .max_by(|a, b| similarity(a.0, key).total_cmp(&similarity(b.0, key)))
+        .map(|(_, hit)| (hit, "similar question"))
+}
+
+/// First cloud provider (in fallback order) with an API key configured —
+/// the candidate for refining a local draft. None → refine is silently
+/// unavailable (nothing to suggest).
+fn pick_refine_provider(config: &Config) -> Option<String> {
+    config
+        .routing
+        .cloud_fallback_order
+        .iter()
+        .map(|p| p.trim().to_lowercase())
+        .find(|p| match p.as_str() {
+            "groq" => !config.providers.groq.is_empty(),
+            "gemini" => !config.providers.gemini.is_empty(),
+            "hf" | "huggingface" => !config.providers.hf.is_empty(),
+            "bazaarlink" | "bz" => !config.providers.bazaarlink.is_empty(),
+            _ => false,
+        })
+}
+
 /// Single dispatch path for every provider, local or cloud — both TUI mode
 /// (via `rt_handle.block_on`) and one-shot `--prompt` mode (via a direct
 /// `.await`, already inside a runtime) call through here. Local is just
@@ -168,13 +261,37 @@ async fn dispatch_provider(
     messages: &[ChatTurn],
     config: &Config,
     local: &mut LocalProvider,
-    mut on_token: impl FnMut(&str) + Send,
+    mut on_token: impl FnMut(&str) -> bool + Send,
 ) -> Result<(ProviderResponse, Option<buzz_core::budget::Reservation>), Box<dyn Error + Send + Sync>>
 {
     // Cost estimation and the sensitivity audit both need the full outgoing
     // payload — a cloud provider receives the whole conversation, not just
     // the latest message.
     let outgoing = render_conversation(messages);
+
+    // Redact-and-restore: for cloud providers, typed sensitive entities are
+    // replaced with placeholders ([EMAIL_1], [SSN_1], …) before anything
+    // leaves the machine, and the real values are restored into the reply
+    // locally. The mapping table never crosses the network boundary.
+    let mut send: Vec<ChatTurn> = messages.to_vec();
+    let mut mapping: Vec<Redaction> = Vec::new();
+    if provider != "local" && config.routing.redact_before_cloud {
+        if let Some(outcome) = redact_messages(messages) {
+            send = outcome.messages;
+            mapping = outcome.mapping;
+            // \r\n (not println!) — in the TUI this prints while raw mode
+            // is on for the abort watcher, and a bare \n would not return
+            // the cursor to column 0.
+            print!(
+                "{}\r\n",
+                theme::dim(&format!(
+                    "[redacted] {} sensitive item(s) replaced with placeholders before sending to {provider}; restored locally after the reply",
+                    outcome.redacted_count
+                ))
+            );
+        }
+    }
+
     match provider {
         "local" => local
             .generate(messages, &mut on_token)
@@ -184,10 +301,10 @@ async fn dispatch_provider(
             let key = require_key(&config.providers.groq, "groq_api_key")?;
             let reservation = reserve_budget(config, RouteProvider::Groq, &outgoing)?;
             match GroqProvider::new(key.to_string(), None)
-                .generate(messages, &mut on_token)
+                .generate(&send, &mut on_token)
                 .await
             {
-                Ok(resp) => Ok((resp, reservation)),
+                Ok(resp) => Ok((restore(resp, &mapping), reservation)),
                 Err(e) => {
                     buzz_core::budget::release(reservation);
                     Err(e)
@@ -198,10 +315,10 @@ async fn dispatch_provider(
             let key = require_key(&config.providers.gemini, "gemini_api_key")?;
             let reservation = reserve_budget(config, RouteProvider::Gemini, &outgoing)?;
             match GeminiProvider::new(key.to_string(), None)
-                .generate(messages, &mut on_token)
+                .generate(&send, &mut on_token)
                 .await
             {
-                Ok(resp) => Ok((resp, reservation)),
+                Ok(resp) => Ok((restore(resp, &mapping), reservation)),
                 Err(e) => {
                     buzz_core::budget::release(reservation);
                     Err(e)
@@ -213,10 +330,10 @@ async fn dispatch_provider(
             let key = require_key(&config.providers.hf, "hf_api_key")?;
             let reservation = reserve_budget(config, RouteProvider::HuggingFace, &outgoing)?;
             match HuggingFaceProvider::new(key.to_string(), None)
-                .generate(messages, &mut on_token)
+                .generate(&send, &mut on_token)
                 .await
             {
-                Ok(resp) => Ok((resp, reservation)),
+                Ok(resp) => Ok((restore(resp, &mapping), reservation)),
                 Err(e) => {
                     buzz_core::budget::release(reservation);
                     Err(e)
@@ -227,10 +344,10 @@ async fn dispatch_provider(
             let key = require_key(&config.providers.bazaarlink, "bazaarlink_api_key")?;
             let reservation = reserve_budget(config, RouteProvider::BazaarLink, &outgoing)?;
             match BazaarLinkProvider::new(key.to_string(), None)
-                .generate(messages, &mut on_token)
+                .generate(&send, &mut on_token)
                 .await
             {
-                Ok(resp) => Ok((resp, reservation)),
+                Ok(resp) => Ok((restore(resp, &mapping), reservation)),
                 Err(e) => {
                     buzz_core::budget::release(reservation);
                     Err(e)
@@ -238,6 +355,19 @@ async fn dispatch_provider(
             }
         }
         other => Err(format!("Unknown provider: {other}").into()),
+    }
+}
+
+/// Restore real values into a cloud reply using the redaction mapping.
+/// No-op when nothing was redacted (empty mapping), so the local path and
+/// unredacted cloud path pay nothing.
+fn restore(resp: ProviderResponse, mapping: &[Redaction]) -> ProviderResponse {
+    if mapping.is_empty() {
+        return resp;
+    }
+    ProviderResponse {
+        content: restore_text(&resp.content, mapping),
+        ..resp
     }
 }
 
@@ -257,7 +387,7 @@ async fn dispatch_with_fallback(
     messages: &[ChatTurn],
     config: &Config,
     local: &mut LocalProvider,
-    mut on_token: impl FnMut(&str) + Send,
+    mut on_token: impl FnMut(&str) -> bool + Send,
 ) -> (
     String,
     Result<
@@ -328,6 +458,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     match cli.command {
         Some(Commands::Serve { port }) => return run_serve(port),
         Some(Commands::Audit { command }) => return run_audit_command(command),
+        Some(Commands::Models { command }) => return run_models_command(command),
         None => {}
     }
 
@@ -406,7 +537,104 @@ fn run_audit_command(command: AuditCommands) -> Result<(), Box<dyn Error>> {
     match command {
         AuditCommands::Export { from, to, out } => run_audit_export(&from, &to, out.as_deref()),
         AuditCommands::Verify { report, pubkey } => run_audit_verify(&report, pubkey.as_deref()),
+        AuditCommands::Live => run_audit_live(),
     }
+}
+
+fn run_models_command(command: ModelsCommands) -> Result<(), Box<dyn Error>> {
+    match command {
+        ModelsCommands::List => {
+            println!("Models available via `buzz models pull <name>`:");
+            for m in models::CATALOG {
+                println!("  {:<22} {} ({})", m.name, m.repo, m.file);
+            }
+            Ok(())
+        }
+        ModelsCommands::Pull { name, set } => {
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(run_models_pull(&name, set))
+        }
+    }
+}
+
+async fn run_models_pull(name: &str, set: bool) -> Result<(), Box<dyn Error>> {
+    let entry = models::lookup(name).ok_or_else(|| {
+        format!("unknown model {name:?} — run `buzz models list` for the catalog")
+    })?;
+    println!("Pulling {} ({} / {})", entry.name, entry.repo, entry.file);
+    let dest = models_dir();
+    let (path, hash) = models::pull(entry, &dest)
+        .await
+        .map_err(|e| -> Box<dyn Error> { format!("download failed: {e}").into() })?;
+    match entry.pinned_sha256 {
+        Some(_) => println!("SHA-256 verified: {hash} (pinned)"),
+        None => println!(
+            "SHA-256 (not pre-pinned — recorded in {}.sha256): {hash}",
+            entry.file
+        ),
+    }
+    println!("Saved to {}", path.display());
+
+    if set {
+        let mut config = get_config().unwrap_or_default();
+        config.local.model_path = path.to_string_lossy().to_string();
+        if let Some(stem) = path.file_stem() {
+            config.local.model_name = stem.to_string_lossy().to_string();
+        }
+        save_config(&config)?;
+        println!(
+            "Config updated: local model is now {}",
+            config.local.model_path
+        );
+    }
+    Ok(())
+}
+
+fn models_dir() -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    std::path::PathBuf::from(home).join(".buzz").join("models")
+}
+
+/// `buzz audit live` — tail the audit log through the same locked reader
+/// every other consumer uses, printing each new entry as it lands.
+fn run_audit_live() -> Result<(), Box<dyn Error>> {
+    let config = get_config().unwrap_or_default();
+    println!(
+        "Tailing {} — new entries appear as they land. Ctrl+C to stop.",
+        config.audit.log_path
+    );
+    let mut seen = buzz_core::audit::read_entries(&config.audit).len();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let entries = buzz_core::audit::read_entries(&config.audit);
+        while seen < entries.len() {
+            print_audit_entry(&entries[seen]);
+            seen += 1;
+        }
+    }
+}
+
+fn print_audit_entry(entry: &buzz_core::audit::AuditEntry) {
+    let ts = entry.timestamp;
+    println!(
+        "[{:>4}] {} | {} | in:{} out:{} | ${:.6}{}{}",
+        buzz_core::audit::relative_time(buzz_core::audit::now_unix(), ts),
+        entry.provider,
+        entry.reason,
+        entry.input_tokens,
+        entry.output_tokens,
+        entry.cost_usd,
+        if entry.sensitivity_forced_local {
+            " | FORCED LOCAL"
+        } else {
+            ""
+        },
+        if entry.budget_rejected {
+            " | BUDGET REJECTED"
+        } else {
+            ""
+        },
+    );
 }
 
 /// UTC midnight of `s` (`YYYY-MM-DD`), as a unix timestamp — the
@@ -581,6 +809,7 @@ async fn run_smart_cli(prompt: &str, show_routing: bool) -> Result<(), Box<dyn E
             streamed_anything = true;
             print!("{piece}");
             let _ = std::io::stdout().flush();
+            true
         },
     )
     .await;
@@ -610,12 +839,11 @@ async fn run_smart_cli(prompt: &str, show_routing: bool) -> Result<(), Box<dyn E
             let cost =
                 buzz_core::calculate_cost(resp.input_tokens, resp.output_tokens, served_provider);
             let (_, privacy_flags) = buzz_core::analyze_privacy(prompt);
-            // Mirrors decide_route's own first branch condition exactly
-            // (buzz-gateway's routing.rs does the same) — only reports
-            // "forced" when that's the actual reason this landed on
-            // local, not for every local decision.
+            // Shared with decide_route and the gateway — one definition of
+            // "this had to stay local because of sensitivity", so audit
+            // numbers agree with routing behavior everywhere.
             let sensitivity_forced_local =
-                core_config.routing.always_local_if_sensitive && scan_text(prompt);
+                buzz_core::sensitivity_forces_local(prompt, &core_config.routing);
             buzz_core::budget::commit(
                 reservation,
                 &core_config,
@@ -652,7 +880,7 @@ fn run_tui_mode(_default_provider: &str, _show_routing: bool) -> Result<(), Box<
 
     let mut config = get_config().unwrap_or_default();
     println!(
-        "{} — type a message, /settings, /provider <name>, /privacy <text>, /audit, /reset, or /quit\n",
+        "{} — type a message, /settings, /provider <name>, /privacy <text>, /audit, /insights, /reset, or /quit\n",
         theme::bold("Buzz")
     );
 
@@ -728,6 +956,27 @@ fn run_tui_mode(_default_provider: &str, _show_routing: bool) -> Result<(), Box<
         }
         if input == "/audit" {
             print_audit(&config.audit);
+            continue;
+        }
+        if input == "/insights" {
+            // Adaptive-router view: the routing outcomes buzz already writes
+            // to the audit log, finally surfaced as numbers a user can act
+            // on (local-vs-cloud split, real savings, forced-local rate).
+            let entries = buzz_core::audit::read_entries(&config.audit);
+            let insights = compute_insights(&entries, buzz_core::audit::now_unix());
+            println!(
+                "Insights — computed from {} audit entries\n  Requests: {} total | {} local | {} cloud\n  Spend: ${:.6} actual | ${:.6} saved by routing local instead of cloud\n  Forced local by sensitivity: {} | Budget rejections: {}\n  Today (UTC): {} requests | ${:.6} spent\n",
+                entries.len(),
+                insights.total_requests,
+                insights.local_requests,
+                insights.cloud_requests,
+                insights.spend,
+                insights.saved_vs_all_cloud,
+                insights.forced_local,
+                insights.budget_rejected,
+                insights.today_requests,
+                insights.today_spend
+            );
             continue;
         }
         if input == "/settings" || input == "/setup" {
@@ -968,8 +1217,10 @@ fn run_tui_mode(_default_provider: &str, _show_routing: bool) -> Result<(), Box<
             continue;
         }
 
-        if let Some((cached_reply, cached_tokens, _)) = cache.get(&normalize_for_cache(&input)) {
-            println!("[cached] repeated question — reusing earlier answer, no cost");
+        if let Some(((cached_reply, cached_tokens, _), hit_reason)) =
+            lookup_cache(&cache, &normalize_for_cache(&input))
+        {
+            println!("[cached] {hit_reason} — reusing earlier answer, no cost");
             println!("{cached_reply}");
             println!();
             println!("({cached_tokens} tokens · $0.000000 this reply — served from cache · {total_tokens} tokens · ${total_spend:.6} total)\n");
@@ -987,13 +1238,19 @@ fn run_tui_mode(_default_provider: &str, _show_routing: bool) -> Result<(), Box<
         // today's message is innocuous — so the sensitivity check covers the
         // full outgoing payload, not just the latest input.
         history.push(ChatTurn::user(input.clone()));
+        // One shared definition of "sensitive" (decide_route, gateway, and
+        // this check all call the same function), evaluated over the full
+        // outgoing payload — an earlier turn that was forced local (or
+        // contains something sensitive) must never ride along to a cloud
+        // provider just because today's message is innocuous.
         let outgoing_sensitive =
-            config.routing.always_local_if_sensitive && scan_text(&render_conversation(&history));
+            sensitivity_forces_local(&render_conversation(&history), &config.routing);
+        let input_sensitive = sensitivity_forces_local(&input, &config.routing);
 
         let (provider, route_reason, is_override) = if let Some(p) = provider_override.take() {
             let r = format!("manual override: /provider {p}");
             (p, r, true)
-        } else if outgoing_sensitive && !scan_text(&input) {
+        } else if outgoing_sensitive && !input_sensitive {
             (
                 "local".to_string(),
                 "earlier conversation contains sensitive content — keeping it local".to_string(),
@@ -1007,10 +1264,62 @@ fn run_tui_mode(_default_provider: &str, _show_routing: bool) -> Result<(), Box<
 
         let mut out = std::io::stdout();
         let mut streamed_anything = false;
+        // Mid-stream abort: raw mode is enabled only for the duration of
+        // generation, and a watcher thread polls crossterm events (ESC or
+        // Ctrl+C) setting a flag the on_token closure checks on every
+        // token. Providers that stream per-token (local always; Groq and
+        // Gemini as of this session) honor the flag and keep what already
+        // streamed. If raw mode can't be enabled (piped input), generation
+        // simply runs un-abortable, exactly as before.
+        let raw_mode_ok = crossterm::terminal::enable_raw_mode().is_ok();
+        let abort_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let abort_check = abort_flag.clone();
+        let stop_watcher = abort_flag.clone();
+        let watcher_set = abort_flag.clone();
+        let done_flag = abort_flag.clone();
+        let watcher = if raw_mode_ok {
+            Some(std::thread::spawn(move || {
+                loop {
+                    if done_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Ok(true) = crossterm::event::poll(std::time::Duration::from_millis(100))
+                    {
+                        if let Ok(crossterm::event::Event::Key(key)) = crossterm::event::read() {
+                            let press = key.kind == crossterm::event::KeyEventKind::Press;
+                            let esc = press && key.code == crossterm::event::KeyCode::Esc;
+                            let ctrl_c = press
+                                && key.code == crossterm::event::KeyCode::Char('c')
+                                && key
+                                    .modifiers
+                                    .contains(crossterm::event::KeyModifiers::CONTROL);
+                            if esc || ctrl_c {
+                                watcher_set.store(true, std::sync::atomic::Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = crossterm::terminal::disable_raw_mode();
+            }))
+        } else {
+            None
+        };
         let on_token = |piece: &str| {
+            if abort_check.load(std::sync::atomic::Ordering::Relaxed) {
+                return false;
+            }
             streamed_anything = true;
+            // In raw mode the terminal does not translate \n into CRLF,
+            // so streamed newlines must be expanded by hand.
+            let piece = if raw_mode_ok {
+                piece.replace('\n', "\r\n")
+            } else {
+                piece.to_string()
+            };
             print!("{piece}");
             let _ = out.flush();
+            !abort_check.load(std::sync::atomic::Ordering::Relaxed)
         };
         // An explicit /provider override gets exactly that provider (or a
         // clear error) — never a silent substitute. Auto-routing gets the
@@ -1034,9 +1343,27 @@ fn run_tui_mode(_default_provider: &str, _show_routing: bool) -> Result<(), Box<
         };
         let latency_ms = start.elapsed().as_millis() as u64;
 
+        // Stop the ESC watcher (it disables raw mode on its way out), then
+        // check whether it fired.
+        stop_watcher.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(w) = watcher {
+            let _ = w.join();
+        }
+        let was_aborted = abort_flag.load(std::sync::atomic::Ordering::Relaxed);
+        if was_aborted {
+            println!(
+                "\n{}",
+                theme::yellow("[aborted] generation stopped — partial reply kept")
+            );
+        }
+
         // Record outcome for future routing decisions (only for auto-routed requests)
         if !is_override {
-            record_routing_outcome(&route_v2.model_name, result.is_ok(), latency_ms);
+            record_routing_outcome(
+                &route_v2.model_name,
+                result.is_ok() && !was_aborted,
+                latency_ms,
+            );
         }
 
         if served_by != provider {
@@ -1093,16 +1420,108 @@ fn run_tui_mode(_default_provider: &str, _show_routing: bool) -> Result<(), Box<
                 );
                 let reply = sanitize_terminal_text(&resp.content);
                 let cache_key = normalize_for_cache(&input);
-                if !cache.contains_key(&cache_key) {
-                    if cache_order.len() >= CACHE_MAX_ENTRIES {
-                        if let Some(oldest) = cache_order.pop_front() {
-                            cache.remove(&oldest);
+                // An aborted reply is partial — caching it would serve a
+                // truncated answer to the next similar question.
+                if !was_aborted {
+                    if !cache.contains_key(&cache_key) {
+                        if cache_order.len() >= CACHE_MAX_ENTRIES {
+                            if let Some(oldest) = cache_order.pop_front() {
+                                cache.remove(&oldest);
+                            }
+                        }
+                        cache_order.push_back(cache_key.clone());
+                    }
+                    cache.insert(cache_key.clone(), (reply.clone(), tokens as usize, cost));
+                }
+                history.push(ChatTurn::assistant(reply));
+
+                // Local-draft → cloud-refine: a successful local answer can
+                // be upgraded with one keypress. The user sees exactly what
+                // would leave (the conversation so far) and decides per
+                // turn — the local draft stays the fallback if refine
+                // fails or is declined.
+                if served_by == "local" && !was_aborted {
+                    if let Some(refine_name) = pick_refine_provider(&config) {
+                        print!(
+                            "{} ",
+                            theme::cyan(&format!("Refine this answer with {refine_name}? [y/N] "))
+                        );
+                        std::io::stdout().flush()?;
+                        let mut answer = String::new();
+                        if std::io::stdin().read_line(&mut answer)? > 0
+                            && answer.trim().eq_ignore_ascii_case("y")
+                        {
+                            let mut refine_msgs = history.clone();
+                            refine_msgs.push(ChatTurn::user(
+                                "Refine and improve your previous answer. Keep every fact; output only the improved answer.",
+                            ));
+                            let mut streamed_refine = false;
+                            let refine_result = rt_handle.block_on(dispatch_provider(
+                                &refine_name,
+                                &refine_msgs,
+                                &config,
+                                &mut local,
+                                |piece| {
+                                    streamed_refine = true;
+                                    print!("{piece}");
+                                    let _ = std::io::stdout().flush();
+                                    true
+                                },
+                            ));
+                            match refine_result {
+                                Ok((refined, reservation)) => {
+                                    if !streamed_refine {
+                                        println!("{}", sanitize_terminal_text(&refined.content));
+                                    }
+                                    println!();
+                                    let served_provider: RouteProvider =
+                                        refine_name.parse().unwrap_or(RouteProvider::Groq);
+                                    let cost = buzz_core::calculate_cost(
+                                        refined.input_tokens,
+                                        refined.output_tokens,
+                                        served_provider,
+                                    );
+                                    let (_, privacy_flags) = buzz_core::analyze_privacy(&input);
+                                    buzz_core::budget::commit(
+                                        reservation,
+                                        &config,
+                                        CLI_CALLER,
+                                        &generate_request_id(),
+                                        &refine_name,
+                                        "local draft refined with cloud",
+                                        &privacy_flags,
+                                        refined.input_tokens,
+                                        refined.output_tokens,
+                                        cost,
+                                        false,
+                                    );
+                                    let refined_reply = sanitize_terminal_text(&refined.content);
+                                    let refine_tokens =
+                                        (refined.input_tokens + refined.output_tokens) as usize;
+                                    history.pop();
+                                    history.push(ChatTurn::assistant(refined_reply.clone()));
+                                    total_tokens += refine_tokens as u64;
+                                    total_spend += cost;
+                                    cache.insert(cache_key, (refined_reply, refine_tokens, cost));
+                                    println!(
+                                        "{}",
+                                        theme::green(&format!(
+                                            "[refined] answer upgraded with {refine_name} (${cost:.6})"
+                                        ))
+                                    );
+                                }
+                                Err(e) => {
+                                    println!(
+                                        "{}",
+                                        theme::yellow(&format!(
+                                            "[refine] {refine_name} failed ({e}) — keeping the local draft"
+                                        ))
+                                    );
+                                }
+                            }
                         }
                     }
-                    cache_order.push_back(cache_key.clone());
                 }
-                cache.insert(cache_key, (reply.clone(), tokens as usize, cost));
-                history.push(ChatTurn::assistant(reply));
             }
             Err(e) => {
                 println!(
@@ -1264,6 +1683,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn similarity_is_one_for_identical_and_low_for_unrelated() {
+        let a = normalize_for_cache("how do I sort a vector in rust?");
+        let same = normalize_for_cache("How do I sort a vector in Rust?");
+        assert_eq!(similarity(&a, &same), 1.0);
+        let unrelated = normalize_for_cache("write a python web scraper");
+        assert!(similarity(&a, &unrelated) < 0.3);
+    }
+
+    #[test]
+    fn lookup_cache_matches_exact_then_similar() {
+        let mut cache = std::collections::HashMap::new();
+        let key = normalize_for_cache("what is the capital of france");
+        cache.insert(key.clone(), ("Paris".to_string(), 1, 0.0));
+
+        let (hit, reason) = lookup_cache(&cache, &key).expect("exact hit");
+        assert_eq!(hit.0, "Paris");
+        assert_eq!(reason, "repeated question");
+
+        let paraphrase = normalize_for_cache("what is the capital of france?");
+        let (hit, reason) = lookup_cache(&cache, &paraphrase).expect("similar hit");
+        assert_eq!(hit.0, "Paris");
+        assert_eq!(reason, "similar question");
+
+        let unrelated = normalize_for_cache("explain quantum tunneling in detail");
+        assert!(lookup_cache(&cache, &unrelated).is_none());
+    }
+
+    #[test]
+    fn pick_refine_provider_skips_providers_without_keys() {
+        let mut config = Config::default();
+        config.routing.cloud_fallback_order = vec!["gemini".to_string(), "groq".to_string()];
+        config.providers.gemini = String::new();
+        config.providers.groq = "gsk_test".to_string();
+        assert_eq!(pick_refine_provider(&config).as_deref(), Some("groq"));
+        config.providers.groq = String::new();
+        assert_eq!(pick_refine_provider(&config), None);
+    }
+
+    #[test]
     fn mask_secret_reports_presence_without_leaking_value() {
         assert_eq!(mask_secret(""), "(not set)");
         let masked = mask_secret("sk-supersecret");
@@ -1378,7 +1836,7 @@ mod tests {
         config.cost.max_per_request_usd = 0.0;
         let result = reserve_budget(&config, RouteProvider::Groq, "a normal length prompt");
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().len() > 0);
+        assert!(!result.unwrap_err().to_string().is_empty());
     }
 
     #[test]

@@ -51,7 +51,7 @@ impl LocalProvider {
     pub fn generate_blocking(
         &mut self,
         prompt: &str,
-        on_token: &mut dyn FnMut(&str),
+        on_token: &mut dyn FnMut(&str) -> bool,
     ) -> Result<ProviderResponse, Box<dyn Error + Send + Sync>> {
         if self.engine.is_none() {
             self.engine = Some(qfz3_engine::Engine::load(
@@ -61,7 +61,13 @@ impl LocalProvider {
             )?);
         }
         let engine = self.engine.as_mut().unwrap();
-        let out = engine.generate_streaming(prompt, 512, |piece| on_token(piece))?;
+        // The engine's streaming callback has no abort channel, so the
+        // bool return cannot interrupt generation — local replies always
+        // run to completion. Documented limitation, not a silent one: the
+        // TUI still honors ESC by discarding whatever arrives after it.
+        let out = engine.generate_streaming(prompt, 512, |piece| {
+            on_token(piece);
+        })?;
         Ok(ProviderResponse {
             content: out.text,
             input_tokens: out.prompt_tokens as u64,
@@ -80,7 +86,7 @@ impl InferenceProvider for LocalProvider {
     async fn generate(
         &mut self,
         messages: &[ChatTurn],
-        on_token: &mut (dyn FnMut(&str) + Send),
+        on_token: &mut (dyn FnMut(&str) -> bool + Send),
     ) -> Result<ProviderResponse, Box<dyn Error + Send + Sync>> {
         let prompt = messages.last().map(|m| m.content.as_str()).unwrap_or("");
         self.generate_blocking(prompt, on_token)
