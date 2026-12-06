@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use std::error::Error;
 
 use super::sse::for_each_sse_data;
-use buzz_core::{InferenceProvider, ProviderResponse};
+use buzz_core::{ChatTurn, InferenceProvider, ProviderResponse};
 
 // gemini-1.5-flash (the original default here) has been fully retired —
 // confirmed live against /v1beta/models, a 404 even with a valid key.
@@ -21,34 +21,52 @@ pub struct GeminiProvider {
 impl GeminiProvider {
     pub fn new(api_key: String, model: Option<String>) -> Self {
         Self {
-            client: Client::new(),
+            client: super::http_client(),
             api_key,
             model: model.unwrap_or_else(|| DEFAULT_MODEL.to_string()),
         }
     }
 }
 
+/// Gemini's `contents` role vocabulary is "user"/"model", not OpenAI's
+/// "user"/"assistant".
+fn to_gemini_contents(messages: &[ChatTurn]) -> Value {
+    let contents: Vec<Value> = messages
+        .iter()
+        .map(|m| {
+            json!({
+                "role": if m.role == "assistant" { "model" } else { m.role.as_str() },
+                "parts": [{"text": m.content}],
+            })
+        })
+        .collect();
+    json!(contents)
+}
+
 impl InferenceProvider for GeminiProvider {
     async fn generate(
         &mut self,
-        prompt: &str,
+        messages: &[ChatTurn],
         on_token: &mut (dyn FnMut(&str) + Send),
     ) -> Result<ProviderResponse, Box<dyn Error + Send + Sync>> {
         // streamGenerateContent + alt=sse is Gemini's documented streaming
         // endpoint — same request body as generateContent, different path
         // suffix and an SSE response instead of one JSON blob.
         let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse&key={}",
-            self.model, self.api_key
+            "https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse",
+            self.model
         );
 
         let start = std::time::Instant::now();
         let response = self
             .client
             .post(&url)
+            // Key goes in a header, never the URL — query strings leak into
+            // proxy logs, reqwest debug output, and error messages.
+            .header("x-goog-api-key", &self.api_key)
             .header("Content-Type", "application/json")
             .json(&json!({
-                "contents": [{"parts": [{"text": prompt}]}],
+                "contents": to_gemini_contents(messages),
                 "generationConfig": {"temperature": 0.7, "maxOutputTokens": 1024}
             }))
             .send()
@@ -61,9 +79,6 @@ impl InferenceProvider for GeminiProvider {
         }
 
         let mut content = String::new();
-        // Real usage, if a chunk happens to include usageMetadata; falls
-        // back to the same length-based estimate the non-streaming path
-        // already used, rather than depending on an unconfirmed field.
         let mut real_input_tokens: Option<u64> = None;
         let mut real_output_tokens: Option<u64> = None;
 
@@ -84,10 +99,11 @@ impl InferenceProvider for GeminiProvider {
         .await?;
 
         if content.is_empty() {
-            return Err("No content in response".into());
+            return Err("No content in Gemini response".into());
         }
 
-        let input_tokens = real_input_tokens.unwrap_or_else(|| (prompt.len() as u64 / 4).max(1));
+        let total_chars: usize = messages.iter().map(|m| m.content.len()).sum();
+        let input_tokens = real_input_tokens.unwrap_or_else(|| (total_chars as u64 / 4).max(1));
         let output_tokens = real_output_tokens.unwrap_or_else(|| (content.len() as u64 / 4).max(1));
 
         Ok(ProviderResponse {
@@ -96,5 +112,29 @@ impl InferenceProvider for GeminiProvider {
             output_tokens,
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assistant_role_maps_to_gemini_model_role() {
+        let convo = vec![ChatTurn::user("hi"), ChatTurn::assistant("hello")];
+        let contents = to_gemini_contents(&convo);
+        assert_eq!(contents[0]["role"], "user");
+        assert_eq!(contents[1]["role"], "model");
+        assert_eq!(contents[1]["parts"][0]["text"], "hello");
+    }
+
+    #[test]
+    fn unknown_roles_pass_through_as_user_shaped() {
+        let convo = vec![ChatTurn {
+            role: "system".to_string(),
+            content: "be terse".to_string(),
+        }];
+        let contents = to_gemini_contents(&convo);
+        assert_eq!(contents[0]["role"], "system");
     }
 }

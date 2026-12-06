@@ -1,12 +1,16 @@
 mod banner;
 mod theme;
 
-use buzz_core::{policy::Config, select_model_with_task, record_routing_outcome};
+use buzz_core::{
+    policy::Config, record_routing_outcome, render_conversation, select_model_with_task, ChatTurn,
+};
 use clap::Parser;
 use std::error::Error;
 use std::io::Write;
 
-use buzz_cli::providers::{BazaarLinkProvider, GeminiProvider, GroqProvider, HuggingFaceProvider, LocalProvider};
+use buzz_cli::providers::{
+    BazaarLinkProvider, GeminiProvider, GroqProvider, HuggingFaceProvider, LocalProvider,
+};
 use buzz_core::{decide_route, scan_text, InferenceProvider, ProviderResponse, RouteProvider};
 
 /// `caller` value for every audit entry buzz-cli itself writes — as
@@ -132,11 +136,25 @@ fn require_key<'a>(key: &'a str, key_name: &str) -> Result<&'a str, Box<dyn Erro
 fn reserve_budget(
     config: &Config,
     provider: RouteProvider,
-    prompt: &str,
+    outgoing: &str,
 ) -> Result<Option<buzz_core::budget::Reservation>, Box<dyn Error + Send + Sync>> {
-    let estimated = buzz_core::budget::estimate_cost(prompt, provider);
+    let estimated = buzz_core::budget::estimate_cost(outgoing, provider);
     buzz_core::budget::reserve(config, provider, estimated).map_err(|e| e.to_string().into())
 }
+
+/// Cache keys collapse case and whitespace so "hi?" and "hi ?" hit the same
+/// entry — exact-string matching made the cache far less useful than the
+/// README promises.
+fn normalize_for_cache(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// FIFO cap on the session reply cache — unbounded growth was a slow leak
+/// for long sessions.
+const CACHE_MAX_ENTRIES: usize = 256;
 
 /// Single dispatch path for every provider, local or cloud — both TUI mode
 /// (via `rt_handle.block_on`) and one-shot `--prompt` mode (via a direct
@@ -147,22 +165,26 @@ fn reserve_budget(
 /// (so a `/settings` key change takes effect on the very next message).
 async fn dispatch_provider(
     provider: &str,
-    prompt: &str,
+    messages: &[ChatTurn],
     config: &Config,
     local: &mut LocalProvider,
     mut on_token: impl FnMut(&str) + Send,
 ) -> Result<(ProviderResponse, Option<buzz_core::budget::Reservation>), Box<dyn Error + Send + Sync>>
 {
+    // Cost estimation and the sensitivity audit both need the full outgoing
+    // payload — a cloud provider receives the whole conversation, not just
+    // the latest message.
+    let outgoing = render_conversation(messages);
     match provider {
         "local" => local
-            .generate(prompt, &mut on_token)
+            .generate(messages, &mut on_token)
             .await
             .map(|resp| (resp, None)),
         "groq" => {
             let key = require_key(&config.providers.groq, "groq_api_key")?;
-            let reservation = reserve_budget(config, RouteProvider::Groq, prompt)?;
+            let reservation = reserve_budget(config, RouteProvider::Groq, &outgoing)?;
             match GroqProvider::new(key.to_string(), None)
-                .generate(prompt, &mut on_token)
+                .generate(messages, &mut on_token)
                 .await
             {
                 Ok(resp) => Ok((resp, reservation)),
@@ -174,9 +196,9 @@ async fn dispatch_provider(
         }
         "gemini" => {
             let key = require_key(&config.providers.gemini, "gemini_api_key")?;
-            let reservation = reserve_budget(config, RouteProvider::Gemini, prompt)?;
+            let reservation = reserve_budget(config, RouteProvider::Gemini, &outgoing)?;
             match GeminiProvider::new(key.to_string(), None)
-                .generate(prompt, &mut on_token)
+                .generate(messages, &mut on_token)
                 .await
             {
                 Ok(resp) => Ok((resp, reservation)),
@@ -189,9 +211,9 @@ async fn dispatch_provider(
 
         "huggingface" | "hf" => {
             let key = require_key(&config.providers.hf, "hf_api_key")?;
-            let reservation = reserve_budget(config, RouteProvider::HuggingFace, prompt)?;
+            let reservation = reserve_budget(config, RouteProvider::HuggingFace, &outgoing)?;
             match HuggingFaceProvider::new(key.to_string(), None)
-                .generate(prompt, &mut on_token)
+                .generate(messages, &mut on_token)
                 .await
             {
                 Ok(resp) => Ok((resp, reservation)),
@@ -203,9 +225,9 @@ async fn dispatch_provider(
         }
         "bazaarlink" | "bz" => {
             let key = require_key(&config.providers.bazaarlink, "bazaarlink_api_key")?;
-            let reservation = reserve_budget(config, RouteProvider::BazaarLink, prompt)?;
+            let reservation = reserve_budget(config, RouteProvider::BazaarLink, &outgoing)?;
             match BazaarLinkProvider::new(key.to_string(), None)
-                .generate(prompt, &mut on_token)
+                .generate(messages, &mut on_token)
                 .await
             {
                 Ok(resp) => Ok((resp, reservation)),
@@ -232,7 +254,7 @@ async fn dispatch_provider(
 async fn dispatch_with_fallback(
     initial: &str,
     fallback_order: &[String],
-    prompt: &str,
+    messages: &[ChatTurn],
     config: &Config,
     local: &mut LocalProvider,
     mut on_token: impl FnMut(&str) + Send,
@@ -261,7 +283,7 @@ async fn dispatch_with_fallback(
 
     let mut last_result = None;
     for provider in &attempts {
-        let result = dispatch_provider(provider, prompt, config, local, &mut on_token).await;
+        let result = dispatch_provider(provider, messages, config, local, &mut on_token).await;
         let succeeded = result.is_ok();
         last_result = Some((provider.clone(), result));
         if succeeded {
@@ -548,10 +570,11 @@ async fn run_smart_cli(prompt: &str, show_routing: bool) -> Result<(), Box<dyn E
         core_config.local.max_context_size,
     );
     let mut streamed_anything = false;
+    let messages = [ChatTurn::user(prompt)];
     let (served_by, result) = dispatch_with_fallback(
         route.provider.as_str(),
         &core_config.routing.cloud_fallback_order,
-        prompt,
+        &messages,
         &core_config,
         &mut local,
         |piece| {
@@ -629,7 +652,7 @@ fn run_tui_mode(_default_provider: &str, _show_routing: bool) -> Result<(), Box<
 
     let mut config = get_config().unwrap_or_default();
     println!(
-        "{} — type a message, /settings, /provider <name>, /audit, /reset, or /quit\n",
+        "{} — type a message, /settings, /provider <name>, /privacy <text>, /audit, /reset, or /quit\n",
         theme::bold("Buzz")
     );
 
@@ -643,9 +666,16 @@ fn run_tui_mode(_default_provider: &str, _show_routing: bool) -> Result<(), Box<
     let mut total_elapsed_ms: f64 = 0.0;
     // Exact-match reply cache for this session: repeating the same question
     // returns the earlier answer instantly instead of re-generating (or
-    // re-paying for) it. Keyed on the literal input text.
+    // re-paying for) it. Keys are normalized (case + whitespace) and the
+    // cache is FIFO-capped.
     let mut cache: std::collections::HashMap<String, (String, usize, f64)> =
         std::collections::HashMap::new();
+    let mut cache_order: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    // Conversation memory: every user message and assistant reply, oldest
+    // first. Cloud providers are stateless, so each dispatch sends the
+    // whole conversation; the local engine keeps its own KV cache and only
+    // consumes the last message (see LocalProvider::generate).
+    let mut history: Vec<ChatTurn> = Vec::new();
 
     let rt = tokio::runtime::Runtime::new()?;
     let rt_handle = rt.handle().clone();
@@ -671,7 +701,17 @@ fn run_tui_mode(_default_provider: &str, _show_routing: bool) -> Result<(), Box<
             total_spend = 0.0;
             total_elapsed_ms = 0.0;
             cache.clear();
+            cache_order.clear();
+            history.clear();
             println!("Conversation reset.\n");
+            continue;
+        }
+        if let Some(text) = input.strip_prefix("/privacy ") {
+            println!("{}\n", buzz_core::get_privacy_report(text.trim()));
+            continue;
+        }
+        if input == "/privacy" {
+            println!("Usage: /privacy <text> — show what Buzz's sensitivity scan flags in a message, without sending anything anywhere.\n");
             continue;
         }
         if input == "/stats" {
@@ -887,10 +927,15 @@ fn run_tui_mode(_default_provider: &str, _show_routing: bool) -> Result<(), Box<
                         continue;
                     }
                     let name = name.trim().to_lowercase();
-                    if !matches!(name.as_str(), "groq" | "gemini" | "hf" | "huggingface" | "bazaarlink" | "bz") {
+                    if !matches!(
+                        name.as_str(),
+                        "groq" | "gemini" | "hf" | "huggingface" | "bazaarlink" | "bz"
+                    ) {
                         println!(
                             "{}\n",
-                            theme::yellow(&format!("Unknown provider: {name}. Use groq|gemini|hf|bazaarlink"))
+                            theme::yellow(&format!(
+                                "Unknown provider: {name}. Use groq|gemini|hf|bazaarlink"
+                            ))
                         );
                         continue;
                     }
@@ -923,19 +968,37 @@ fn run_tui_mode(_default_provider: &str, _show_routing: bool) -> Result<(), Box<
             continue;
         }
 
-        if let Some((cached_reply, cached_tokens, _)) = cache.get(&input) {
+        if let Some((cached_reply, cached_tokens, _)) = cache.get(&normalize_for_cache(&input)) {
             println!("[cached] repeated question — reusing earlier answer, no cost");
             println!("{cached_reply}");
             println!();
             println!("({cached_tokens} tokens · $0.000000 this reply — served from cache · {total_tokens} tokens · ${total_spend:.6} total)\n");
+            history.push(ChatTurn::user(input.clone()));
+            history.push(ChatTurn::assistant(cached_reply.clone()));
             continue;
         }
         // Task classification and smart routing decision
         let route_v2 = select_model_with_task(&input, config.routing.smart_routing);
 
+        // Cloud providers are stateless, so every dispatch now sends the
+        // WHOLE conversation. The current message alone may scan clean, but
+        // an earlier turn that was forced local (or contains something
+        // sensitive) must never ride along to a cloud provider just because
+        // today's message is innocuous — so the sensitivity check covers the
+        // full outgoing payload, not just the latest input.
+        history.push(ChatTurn::user(input.clone()));
+        let outgoing_sensitive =
+            config.routing.always_local_if_sensitive && scan_text(&render_conversation(&history));
+
         let (provider, route_reason, is_override) = if let Some(p) = provider_override.take() {
             let r = format!("manual override: /provider {p}");
             (p, r, true)
+        } else if outgoing_sensitive && !scan_text(&input) {
+            (
+                "local".to_string(),
+                "earlier conversation contains sensitive content — keeping it local".to_string(),
+                false,
+            )
         } else {
             let route = decide_route(&input, &config.routing);
             (route.provider.as_str().to_string(), route.reason, false)
@@ -956,21 +1019,21 @@ fn run_tui_mode(_default_provider: &str, _show_routing: bool) -> Result<(), Box<
         let start = std::time::Instant::now();
         let (served_by, result) = if is_override {
             let r = rt_handle.block_on(dispatch_provider(
-                &provider, &input, &config, &mut local, on_token,
+                &provider, &history, &config, &mut local, on_token,
             ));
             (provider.clone(), r)
         } else {
             rt_handle.block_on(dispatch_with_fallback(
                 &provider,
                 &config.routing.cloud_fallback_order,
-                &input,
+                &history,
                 &config,
                 &mut local,
                 on_token,
             ))
         };
         let latency_ms = start.elapsed().as_millis() as u64;
-        
+
         // Record outcome for future routing decisions (only for auto-routed requests)
         if !is_override {
             record_routing_outcome(&route_v2.model_name, result.is_ok(), latency_ms);
@@ -1009,8 +1072,7 @@ fn run_tui_mode(_default_provider: &str, _show_routing: bool) -> Result<(), Box<
                 total_spend += cost;
                 total_elapsed_ms += resp.elapsed_ms;
                 let (_, privacy_flags) = buzz_core::analyze_privacy(&input);
-                let sensitivity_forced_local =
-                    config.routing.always_local_if_sensitive && scan_text(&input);
+                let sensitivity_forced_local = outgoing_sensitive;
                 buzz_core::budget::commit(
                     reservation,
                     &config,
@@ -1029,10 +1091,18 @@ fn run_tui_mode(_default_provider: &str, _show_routing: bool) -> Result<(), Box<
                 println!(
                     "({tokens} tokens · ${cost:.6} this reply · {speed:.1} tok/s · {secs:.2}s · {total_tokens} tokens · ${total_spend:.6} total)\n"
                 );
-                cache.insert(
-                    input.clone(),
-                    (sanitize_terminal_text(&resp.content), tokens as usize, cost),
-                );
+                let reply = sanitize_terminal_text(&resp.content);
+                let cache_key = normalize_for_cache(&input);
+                if !cache.contains_key(&cache_key) {
+                    if cache_order.len() >= CACHE_MAX_ENTRIES {
+                        if let Some(oldest) = cache_order.pop_front() {
+                            cache.remove(&oldest);
+                        }
+                    }
+                    cache_order.push_back(cache_key.clone());
+                }
+                cache.insert(cache_key, (reply.clone(), tokens as usize, cost));
+                history.push(ChatTurn::assistant(reply));
             }
             Err(e) => {
                 println!(

@@ -12,7 +12,10 @@ buzz-core = { path = "../buzz-core" }
 qfz3-engine = { git = "https://github.com/zerocopies/qfz3.git", rev = "0b8f151792f4fb68cbb23266cd766b0aa792730e" }
 tokio = { version = "1", features = ["full", "macros", "rt-multi-thread"] }
 crossterm = "0.27"
-reqwest = { version = "0.12", features = ["json", "stream"] }
+# rustls instead of the default native-tls: no OpenSSL system dependency
+# (the workspace failed to build on any machine without libssl-dev +
+# pkg-config), and static/portable release binaries become possible.
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 futures-util = "0.3"
 serde_json = "1.0.151"
 serde = { version = "1", features = ["derive"] }

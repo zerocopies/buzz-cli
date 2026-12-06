@@ -1,6 +1,6 @@
 use std::error::Error;
 
-use buzz_core::{InferenceProvider, ProviderResponse};
+use buzz_core::{ChatTurn, InferenceProvider, ProviderResponse};
 
 /// Wraps the local qfz3-engine, loading it once on first use and reusing it
 /// (and its KV cache / turn counter) for the rest of the session — this is
@@ -72,11 +72,17 @@ impl LocalProvider {
 }
 
 impl InferenceProvider for LocalProvider {
+    /// The engine's KV cache already holds every earlier turn of this
+    /// session (it persists across `generate` calls; see `reset`), so only
+    /// the last message is fed in — passing the full history here would
+    /// duplicate it. Cloud providers get the full history instead, because
+    /// their HTTP APIs are stateless.
     async fn generate(
         &mut self,
-        prompt: &str,
+        messages: &[ChatTurn],
         on_token: &mut (dyn FnMut(&str) + Send),
     ) -> Result<ProviderResponse, Box<dyn Error + Send + Sync>> {
+        let prompt = messages.last().map(|m| m.content.as_str()).unwrap_or("");
         self.generate_blocking(prompt, on_token)
     }
 }

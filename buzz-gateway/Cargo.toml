@@ -14,7 +14,6 @@ tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.5", features = ["trace", "timeout"] }
 
 # --- Streaming ---
-tokio-stream = "0.1"
 futures = "0.3"
 async-stream = "0.3"
 

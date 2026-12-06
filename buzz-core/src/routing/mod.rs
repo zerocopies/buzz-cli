@@ -1,7 +1,9 @@
-pub mod model_profile;
-pub mod metrics;
 pub mod enhanced_router;
+pub mod metrics;
+pub mod model_profile;
 
+pub use enhanced_router::{
+    classify_task, record_routing_outcome, select_model_with_task, RoutingDecision,
+};
+pub use metrics::{get_metrics, record_request_failure, record_request_success};
 pub use model_profile::{ModelProfile, TaskType};
-pub use metrics::{get_metrics, record_request_success, record_request_failure};
-pub use enhanced_router::{select_model_with_task, record_routing_outcome, RoutingDecision, classify_task};

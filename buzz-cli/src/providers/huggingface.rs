@@ -2,7 +2,7 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use std::error::Error;
 
-use buzz_core::{InferenceProvider, ProviderResponse};
+use buzz_core::{render_conversation, ChatTurn, InferenceProvider, ProviderResponse};
 
 const HF_ENDPOINT: &str = "https://api-inference.huggingface.co/models";
 const DEFAULT_MODEL: &str = "meta-llama/Llama-3.3-70B-Instruct";
@@ -16,7 +16,7 @@ pub struct HuggingFaceProvider {
 impl HuggingFaceProvider {
     pub fn new(api_key: String, model: Option<String>) -> Self {
         Self {
-            client: Client::new(),
+            client: super::http_client(),
             api_key,
             model: model.unwrap_or_else(|| DEFAULT_MODEL.to_string()),
         }
@@ -26,7 +26,7 @@ impl HuggingFaceProvider {
 impl InferenceProvider for HuggingFaceProvider {
     async fn generate(
         &mut self,
-        prompt: &str,
+        messages: &[ChatTurn],
         _on_token: &mut (dyn FnMut(&str) + Send),
     ) -> Result<ProviderResponse, Box<dyn Error + Send + Sync>> {
         let url = format!("{}/{}", HF_ENDPOINT, self.model);
@@ -38,7 +38,7 @@ impl InferenceProvider for HuggingFaceProvider {
             .header("Authorization", format!("Bearer {}", self.api_key))
             .header("Content-Type", "application/json")
             .json(&json!({
-                "inputs": prompt,
+                "inputs": render_conversation(messages),
                 "parameters": {
                     "temperature": 0.7,
                     "max_new_tokens": 1024,
@@ -64,7 +64,8 @@ impl InferenceProvider for HuggingFaceProvider {
             .ok_or("No content in HuggingFace response")?
             .to_string();
 
-        let input_tokens = prompt.len() as u64 / 4;
+        let total_chars: usize = messages.iter().map(|m| m.content.len()).sum();
+        let input_tokens = total_chars as u64 / 4;
         let output_tokens = content.len() as u64 / 4;
 
         Ok(ProviderResponse {
