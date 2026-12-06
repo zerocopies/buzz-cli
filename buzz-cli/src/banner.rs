@@ -1,9 +1,9 @@
 pub fn print_banner() {
     let orange = "\x1b[38;5;208m";
-    let white  = "\x1b[97m";
-    let black  = "\x1b[90m";
-    let reset  = "\x1b[0m";
-    let bold   = "\x1b[1m";
+    let white = "\x1b[97m";
+    let black = "\x1b[90m";
+    let reset = "\x1b[0m";
+    let bold = "\x1b[1m";
 
     let body_rows: [(usize, usize); 9] = [
         (6, 17),
@@ -18,18 +18,19 @@ pub fn print_banner() {
     ];
 
     let tail_rows: [Option<(usize, usize)>; 9] = [
-        None, None, None,
+        None,
+        None,
+        None,
         Some((24, 26)),
         Some((24, 27)),
         Some((24, 26)),
-        None, None, None,
+        None,
+        None,
+        None,
     ];
 
-    let stripes: [(usize, usize, usize, usize); 3] = [
-        (4, 5, 6, 7),
-        (11, 12, 13, 14),
-        (17, 18, 19, 20),
-    ];
+    let stripes: [(usize, usize, usize, usize); 3] =
+        [(4, 5, 6, 7), (11, 12, 13, 14), (17, 18, 19, 20)];
 
     let eye = (2usize, 3usize);
 
@@ -41,7 +42,7 @@ pub fn print_banner() {
 
         for col in 0..=max_col {
             let in_body = col >= start && col <= end;
-            let in_tail = tail.map_or(false, |(s, e)| col >= s && col <= e);
+            let in_tail = tail.is_some_and(|(s, e)| col >= s && col <= e);
 
             if !in_body && !in_tail {
                 line.push(' ');

@@ -18,7 +18,7 @@ Buzz also actively watches for things you probably don't want leaving your devic
 
 - Rust 1.75+ (to build)
 - A local GGUF model file. Not included in the repository — GGUF files typically run 500MB–5GB, too large for git. See "Getting a model" below.
-- Optionally, your own API key for a cloud provider, if you want cloud fallback for complex questions. Buzz currently supports bring-your-own-key for Groq, Gemini, and Hugging Face — use whichever you already have an account with.
+- Optionally, your own API key for a cloud provider, if you want cloud fallback for complex questions. Buzz currently supports bring-your-own-key for Groq, Gemini, Hugging Face, and BazaarLink — use whichever you already have an account with.
 
 ---
 
@@ -57,9 +57,12 @@ Or download any GGUF file for these architectures directly from your browser (e.
 git clone <this-repo-url>
 cd buzz-cli
 cargo install --path buzz-cli
+cargo install --path buzz-gateway
 ```
 
 This builds Buzz and installs it to your Cargo bin directory (usually `~/.cargo/bin`, which should already be on your `$PATH`). Once installed, `buzz-cli` works from any directory.
+
+**Both binaries are needed**: `buzz-cli serve` execs a sibling `buzz-gateway` binary from the same directory, so installing only `buzz-cli` means the `serve` subcommand fails with "buzz-gateway binary not found".
 
 ---
 
@@ -87,7 +90,7 @@ buzz-cli
 Starts an interactive chat. Type a message, press Enter, get a reply.
 
 ```
-Buzz — type a message, /settings, /provider <name>, /reset, or /quit
+Buzz — type a message, /settings, /provider <name>, /privacy <text>, /reset, or /quit
 
 > what's a good name for a coffee shop?
 [local] simple query (complexity=1)
@@ -112,6 +115,7 @@ Sends a single prompt, prints the answer, exits. No conversation memory. Add `--
 | `/settings` | Show current provider keys (masked), model path, and budget |
 | `/settings <provider\|model\|budget> <value>` | Set your own API key for a provider, or change the model path / budget, without leaving the chat |
 | `/provider <name>` | Route the *next* message only to a specific provider (`local` or one of your configured cloud providers) — routing then returns to automatic |
+| `/privacy <text>` | Run the sensitivity scan on arbitrary text and show exactly what it flags — never sends anything anywhere |
 | `/reset` | Clear conversation memory and the response cache |
 | `/stats` | Show session token and spend totals |
 | `/quit` or `/exit` | Leave |
@@ -122,7 +126,13 @@ Example — adding your own key for a provider without re-running setup:
 groq key updated
 ```
 
-Buzz currently recognizes `groq`, `gemini`, and `hf` as provider names — use `/settings` (with no arguments) to see the exact list and your current status for each.
+Buzz currently recognizes `groq`, `gemini`, `hf`, and `bazaarlink` (alias `bz`) as provider names — use `/settings` (with no arguments) to see the exact list and your current status for each.
+
+### Conversation memory
+
+Cloud providers are stateless, so every message you send them includes the full conversation so far — which means multi-turn memory works the same whether a message runs locally or in the cloud, and switching providers mid-conversation no longer loses context. `/reset` clears it.
+
+The local engine keeps the same memory in its KV cache instead (only your latest message is fed to it). Either way, memory never leaves your machine unless that specific message is routed to the cloud.
 
 ---
 
@@ -130,7 +140,7 @@ Buzz currently recognizes `groq`, `gemini`, and `hf` as provider names — use `
 
 Every message is checked in this order:
 
-1. **Sensitive content check** — if the message matches a pattern for an SSN, email, phone number, credit card, API key/token, IP address, or a sensitive keyword (password, secret, confidential, etc.), it is forced local. No exceptions, regardless of provider setting.
+1. **Sensitive content check** — if the message matches a pattern for an SSN, email, phone number, Luhn-valid credit card, API key/token (known vendor prefixes like `sk-`, `ghp_`, `AKIA`, plus high-entropy unprefixed tokens), IP address, or a sensitive keyword (password, secret, credential, etc.), it is forced local. No exceptions, regardless of provider setting. Because cloud providers receive the whole conversation, the scan covers **everything that would leave the machine** — an earlier sensitive turn keeps later messages local too. Use `/privacy <text>` to see exactly what the scan flags before you send anything.
 2. **Manual override** — if you just ran `/provider <name>`, that applies to this one message.
 3. **Complexity** — short, simple messages stay local; longer or more complex ones may route to your configured cloud fallback provider, if one is set up.
 
@@ -196,7 +206,7 @@ Everything above is Buzz telling you what it did, in the moment. There's a compa
 
 ## Caching
 
-If you ask the exact same question twice in one session, the second time is instant and free — Buzz reuses the earlier answer instead of generating (or paying for) it again:
+If you ask the exact same question twice in one session, the second time is instant and free — Buzz reuses the earlier answer instead of generating (or paying for) it again. Matching ignores case and extra whitespace, so `hi?` and `hi ?` hit the same entry; the cache holds the last 256 distinct questions per session:
 
 ```
 > hi who are you?

@@ -1,3 +1,39 @@
+/// One turn of a conversation — the unit `InferenceProvider::generate`
+/// receives. `role` is `"user"` or `"assistant"` (OpenAI convention; the
+/// Gemini provider maps `"assistant"` to Gemini's `"model"` role).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChatTurn {
+    pub role: String,
+    pub content: String,
+}
+
+impl ChatTurn {
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: "user".to_string(),
+            content: content.into(),
+        }
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: "assistant".to_string(),
+            content: content.into(),
+        }
+    }
+}
+
+/// Render a conversation the way string-prompt backends (HuggingFace's
+/// `inputs`, the sensitivity scanner's view of what would leave the
+/// machine) need it: `role: content` per line, oldest first.
+pub fn render_conversation(messages: &[ChatTurn]) -> String {
+    messages
+        .iter()
+        .map(|m| format!("{}: {}", m.role, m.content))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Response from any inference provider, local or cloud. Token counts are
 /// kept split (not pre-priced) so cost is always computed in exactly one
 /// place — `crate::core::cost::calculate_cost` — instead of each provider
@@ -29,6 +65,18 @@ impl ProviderResponse {
 /// and every cloud provider implement the same trait, so callers dispatch
 /// through one code path instead of branching on "is this local or cloud."
 ///
+/// `messages` is the FULL conversation, oldest first, ending with the
+/// message being answered now. Each backend consumes it the way that
+/// backend keeps context:
+///   - local: the engine's KV cache already holds every earlier turn, so
+///     only the last message is fed in — feeding the full history would
+///     duplicate it.
+///   - cloud (OpenAI/Gemini-shaped): the HTTP API is stateless, so the
+///     whole conversation is sent as the request's message array.
+///
+/// Callers that want a one-shot, memoryless exchange pass a single-element
+/// slice — identical to the old single-prompt behavior.
+///
 /// `on_token` is called for each incrementally decoded piece, for providers
 /// that support streaming (currently the local engine and Groq/Gemini);
 /// providers that only return a full response at once simply never call
@@ -50,7 +98,7 @@ impl ProviderResponse {
 pub trait InferenceProvider {
     async fn generate(
         &mut self,
-        prompt: &str,
+        messages: &[ChatTurn],
         on_token: &mut (dyn FnMut(&str) + Send),
     ) -> Result<ProviderResponse, Box<dyn std::error::Error + Send + Sync>>;
 }
@@ -78,5 +126,23 @@ mod tests {
     fn tokens_per_second_is_zero_when_elapsed_is_zero() {
         assert_eq!(response(100, 0.0).tokens_per_second(), 0.0);
         assert_eq!(response(100, -5.0).tokens_per_second(), 0.0);
+    }
+
+    #[test]
+    fn render_conversation_preserves_order_and_roles() {
+        let convo = vec![
+            ChatTurn::user("hi"),
+            ChatTurn::assistant("hello"),
+            ChatTurn::user("bye"),
+        ];
+        assert_eq!(
+            render_conversation(&convo),
+            "user: hi\nassistant: hello\nuser: bye"
+        );
+    }
+
+    #[test]
+    fn render_conversation_empty_is_empty() {
+        assert_eq!(render_conversation(&[]), "");
     }
 }

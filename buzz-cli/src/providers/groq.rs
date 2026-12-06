@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use std::error::Error;
 
 use super::sse::for_each_sse_data;
-use buzz_core::{InferenceProvider, ProviderResponse};
+use buzz_core::{ChatTurn, InferenceProvider, ProviderResponse};
 
 const GROQ_ENDPOINT: &str = "https://api.groq.com/openai/v1/chat/completions";
 
@@ -16,7 +16,7 @@ pub struct GroqProvider {
 impl GroqProvider {
     pub fn new(api_key: String, model: Option<String>) -> Self {
         Self {
-            client: Client::new(),
+            client: super::http_client(),
             api_key,
             model: model.unwrap_or_else(|| "llama-3.3-70b-versatile".to_string()),
         }
@@ -46,7 +46,7 @@ impl GroqProvider {
 impl InferenceProvider for GroqProvider {
     async fn generate(
         &mut self,
-        prompt: &str,
+        messages: &[ChatTurn],
         on_token: &mut (dyn FnMut(&str) + Send),
     ) -> Result<ProviderResponse, Box<dyn Error + Send + Sync>> {
         let start = std::time::Instant::now();
@@ -56,7 +56,7 @@ impl InferenceProvider for GroqProvider {
             .header("Authorization", format!("Bearer {}", self.api_key))
             .json(&json!({
                 "model": self.model,
-                "messages": [{"role": "user", "content": prompt}],
+                "messages": messages,
                 "temperature": 0.7,
                 "max_tokens": 1024,
                 "stream": true
@@ -98,7 +98,8 @@ impl InferenceProvider for GroqProvider {
             return Err("No content in Groq response".into());
         }
 
-        let input_tokens = real_input_tokens.unwrap_or_else(|| (prompt.len() as u64 / 4).max(1));
+        let total_chars: usize = messages.iter().map(|m| m.content.len()).sum();
+        let input_tokens = real_input_tokens.unwrap_or_else(|| (total_chars as u64 / 4).max(1));
         let output_tokens = real_output_tokens.unwrap_or_else(|| (content.len() as u64 / 4).max(1));
 
         Ok(ProviderResponse {

@@ -1,5 +1,7 @@
-use buzz_core::provider::{InferenceProvider, ProviderResponse};
 use serde::{Deserialize, Serialize};
+use std::error::Error;
+
+use buzz_core::{ChatTurn, InferenceProvider, ProviderResponse};
 
 #[derive(Debug, Serialize)]
 struct BazaarLinkRequest {
@@ -53,21 +55,25 @@ impl BazaarLinkProvider {
 impl InferenceProvider for BazaarLinkProvider {
     async fn generate(
         &mut self,
-        prompt: &str,
+        messages: &[ChatTurn],
         on_token: &mut (dyn FnMut(&str) + Send),
-    ) -> Result<ProviderResponse, Box<dyn std::error::Error + Send + Sync>> {
-        let client = reqwest::Client::new();
+    ) -> Result<ProviderResponse, Box<dyn Error + Send + Sync>> {
+        let client = super::http_client();
         let request = BazaarLinkRequest {
             model: self.model.clone(),
-            messages: vec![Message {
-                role: "user".to_string(),
-                content: prompt.to_string(),
-            }],
+            messages: messages
+                .iter()
+                .map(|m| Message {
+                    role: m.role.clone(),
+                    content: m.content.clone(),
+                })
+                .collect(),
             max_tokens: 1000,
         };
 
         let start = std::time::Instant::now();
-        let response = client.post("https://api.bazaarlink.ai/v1/chat/completions")
+        let response = client
+            .post("https://api.bazaarlink.ai/v1/chat/completions")
             .header("Authorization", format!("Bearer {}", self.api_key))
             .header("Content-Type", "application/json")
             .json(&request)
@@ -83,7 +89,9 @@ impl InferenceProvider for BazaarLinkProvider {
         let data: BazaarLinkResponse = response.json().await?;
         let elapsed = start.elapsed().as_secs_f64() * 1000.0;
 
-        let content = data.choices.first()
+        let content = data
+            .choices
+            .first()
             .map(|c| c.message.content.clone())
             .unwrap_or_default();
 

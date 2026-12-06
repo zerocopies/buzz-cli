@@ -70,19 +70,21 @@ fn error_response(status: StatusCode, message: &str, error_type: &str) -> Respon
     (status, Json(body)).into_response()
 }
 
-/// Every message's content, role-prefixed and newline-joined, into the
-/// single prompt string the provider clients expect (they were built for
-/// buzz-cli's one-turn-at-a-time usage, not a structured messages array).
-/// Distinct from routing.rs's own flattening (content-only, no role
-/// labels) — that one only feeds a heuristic sensitivity/complexity scan,
-/// this one is what the model actually reads, so preserving who-said-what
-/// materially affects response quality on multi-turn conversations.
-fn build_prompt(messages: &[ChatMessage]) -> String {
+/// The request's messages as `ChatTurn`s — the full conversation, passed
+/// through to the provider clients as-is. Cloud providers send every turn
+/// in the request (their HTTP APIs are stateless); the local engine
+/// consumes only the last message (its KV cache already holds the rest).
+/// Preserving who-said-what materially affects response quality on
+/// multi-turn conversations, which is why this is structured rather than
+/// flattened into one string.
+fn to_chat_turns(messages: &[ChatMessage]) -> Vec<buzz_core::ChatTurn> {
     messages
         .iter()
-        .map(|m| format!("{}: {}", m.role, m.content))
-        .collect::<Vec<_>>()
-        .join("\n")
+        .map(|m| buzz_core::ChatTurn {
+            role: m.role.clone(),
+            content: m.content.clone(),
+        })
+        .collect()
 }
 
 pub async fn chat_completions(
@@ -131,12 +133,19 @@ pub async fn chat_completions(
         }
     };
 
-    let prompt = build_prompt(&req.messages);
+    if req.messages.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "messages must not be empty",
+            "invalid_request_error",
+        );
+    }
+    let messages = to_chat_turns(&req.messages);
 
     if req.stream {
-        stream_response(state, request_id, req.model, caller_id, decision, prompt).into_response()
+        stream_response(state, request_id, req.model, caller_id, decision, messages).into_response()
     } else {
-        blocking_response(state, request_id, req.model, caller_id, decision, prompt)
+        blocking_response(state, request_id, req.model, caller_id, decision, messages)
             .await
             .into_response()
     }
@@ -152,15 +161,18 @@ pub async fn chat_completions(
 async fn dispatch(
     state: &AppState,
     target: &RouteTarget,
-    prompt: &str,
+    messages: &[buzz_core::ChatTurn],
     mut on_token: impl FnMut(&str) + Send + 'static,
 ) -> Result<buzz_core::ProviderResponse, String> {
     match target {
         RouteTarget::Local => {
-            state
-                .local_engine
-                .generate(prompt.to_string(), on_token)
-                .await
+            // LocalEngine resets its KV cache before every generation —
+            // HTTP is stateless and the conversation may come from a
+            // different caller than the last request — so the engine gets
+            // the full conversation as one prompt, exactly what the old
+            // role-prefixed flattening produced.
+            let prompt = buzz_core::render_conversation(messages);
+            state.local_engine.generate(prompt, on_token).await
         }
         RouteTarget::Groq => {
             let key = state.config.providers.groq.trim();
@@ -168,7 +180,7 @@ async fn dispatch(
                 return Err("no groq_api_key configured".to_string());
             }
             buzz_cli::providers::GroqProvider::new(key.to_string(), None)
-                .generate(prompt, &mut on_token)
+                .generate(messages, &mut on_token)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -178,7 +190,7 @@ async fn dispatch(
                 return Err("no gemini_api_key configured".to_string());
             }
             buzz_cli::providers::GeminiProvider::new(key.to_string(), None)
-                .generate(prompt, &mut on_token)
+                .generate(messages, &mut on_token)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -192,7 +204,7 @@ async fn dispatch(
                 return Err("no hf_api_key configured".to_string());
             }
             buzz_cli::providers::HuggingFaceProvider::new(key.to_string(), None)
-                .generate(prompt, &mut on_token)
+                .generate(messages, &mut on_token)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -202,7 +214,7 @@ async fn dispatch(
                 return Err("no bazaarlink_api_key configured".to_string());
             }
             buzz_cli::providers::BazaarLinkProvider::new(key.to_string(), None)
-                .generate(prompt, &mut on_token)
+                .generate(messages, &mut on_token)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -223,9 +235,9 @@ async fn blocking_response(
     model: String,
     caller_id: String,
     decision: RouteDecision,
-    prompt: String,
+    messages: Vec<buzz_core::ChatTurn>,
 ) -> Response {
-    match dispatch(&state, &decision.target, &prompt, |_| {}).await {
+    match dispatch(&state, &decision.target, &messages, |_| {}).await {
         Ok(resp) => {
             let cost =
                 buzz_core::calculate_cost(resp.input_tokens, resp.output_tokens, decision.provider);
@@ -292,7 +304,7 @@ fn stream_response(
     model: String,
     caller_id: String,
     decision: RouteDecision,
-    prompt: String,
+    messages: Vec<buzz_core::ChatTurn>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let stream = async_stream::stream! {
         let created = chrono::Utc::now().timestamp();
@@ -315,9 +327,8 @@ fn stream_response(
         let gen_task = {
             let state = Arc::clone(&state);
             let target = decision.target.clone();
-            let prompt = prompt.clone();
             tokio::spawn(async move {
-                dispatch(&state, &target, &prompt, move |piece: &str| {
+                dispatch(&state, &target, &messages, move |piece: &str| {
                     let _ = tx.send(piece.to_string());
                 })
                 .await
@@ -470,7 +481,7 @@ mod tests {
             "test-model".to_string(),
             "test-caller".to_string(),
             decision,
-            "hello".to_string(),
+            vec![buzz_core::ChatTurn::user("hello")],
         )
         .await;
 

@@ -10,7 +10,7 @@ curl -s -X POST "https://api.groq.com/openai/v1/chat/completions" \
   -H "Authorization: Bearer $API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "llama3-70b-8192",
+    "model": "llama-3.3-70b-versatile",
     "messages": [{"role": "user", "content": "hello"}],
     "max_tokens": 10
   }' | jq '.'
